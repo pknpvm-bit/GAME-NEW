@@ -1,0 +1,133 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3"
+  GODOT_RELEASE: "stable"
+  MAX_APK_MB: "500"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK
+        run: |
+          export ANDROID_SDK_ROOT="$HOME/android-sdk"
+          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
+          curl -fsSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdtools.zip -d "$ANDROID_SDK_ROOT/cmdline-tools"
+          mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "build-tools;34.0.0" "platforms;android-34" \
+            "cmake;3.10.2.4988404" "ndk;23.2.8568313"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Install Godot and export templates
+        run: |
+          V="${GODOT_VERSION}-${GODOT_RELEASE}"
+          BASE="https://github.com/godotengine/godot/releases/download/${V}"
+          curl -fsSL -o godot.zip "${BASE}/Godot_v${V}_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "${BASE}/Godot_v${V}_export_templates.tpz"
+          unzip -q godot.zip
+          sudo mv "Godot_v${V}_linux.x86_64" /usr/local/bin/godot
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          unzip -q templates.tpz -d tpl
+          mv tpl/templates "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}"
+          godot --headless --version
+
+      - name: Create debug keystore and editor settings
+        run: |
+          keytool -genkey -v -keystore "$HOME/debug.keystore" -alias androiddebugkey \
+            -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres" <<SETTINGS
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_SDK_ROOT}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          SETTINGS
+          sed -i 's/^          //' "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres"
+
+      - name: Import project resources
+        run: |
+          godot --headless --path . --import || true
+          godot --headless --path . --import
+
+      - name: Validate project
+        run: godot --headless --path . --script tools/validate.gd
+
+      - name: Self-test (logic and integration checks)
+        continue-on-error: true
+        run: |
+          mkdir -p logs
+          timeout 300 godot --headless --path . --fixed-fps 60 res://scenes/selftest.tscn > logs/selftest.log 2>&1 || true
+          {
+            echo "### Self-test"
+            grep -E "SELFTEST (PASSED|FAILED)" logs/selftest.log || echo "no result line (the test did not finish)"
+            echo '```'
+            grep -E "^FAIL|SCRIPT ERROR|Parse Error|^   - " logs/selftest.log | head -80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -q "SELFTEST PASSED" logs/selftest.log
+
+      - name: Smoke test (run the game headless)
+        continue-on-error: true
+        run: |
+          mkdir -p logs
+          timeout 240 godot --headless --path . --fixed-fps 60 --quit-after 900 res://scenes/test_arena.tscn > logs/smoke_arena.log 2>&1 || true
+          timeout 600 godot --headless --path . --fixed-fps 60 --quit-after 3000 res://scenes/world.tscn > logs/smoke_world.log 2>&1 || true
+          {
+            echo "### Smoke test"
+            for f in logs/smoke_arena.log logs/smoke_world.log; do
+              echo "**$f**: $(grep -cE 'SCRIPT ERROR|Parse Error|ERROR:' "$f" || true) error lines"
+              echo '```'
+              grep -E 'SCRIPT ERROR|Parse Error|ERROR:' "$f" | sort | uniq -c | sort -rn | head -25 || true
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          ! grep -qE 'SCRIPT ERROR|Parse Error' logs/smoke_arena.log logs/smoke_world.log
+
+      - name: Export Android APK
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/BharatBattleRoyale.apk
+
+      - name: Check APK exists and size
+        run: |
+          test -f build/BharatBattleRoyale.apk || { echo "APK missing"; exit 1; }
+          SIZE=$(stat -c%s build/BharatBattleRoyale.apk)
+          echo "APK size: $((SIZE/1024/1024)) MB ($SIZE bytes)"
+          echo "### APK size: $((SIZE/1024/1024)) MB of ${MAX_APK_MB} MB allowed" >> "$GITHUB_STEP_SUMMARY"
+          LIMIT=$((MAX_APK_MB*1024*1024))
+          [ "$SIZE" -le "$LIMIT" ] || { echo "APK exceeds ${MAX_APK_MB} MB"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BharatBattleRoyale-apk
+          path: build/BharatBattleRoyale.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-logs
+          path: logs/
+          if-no-files-found: ignore
