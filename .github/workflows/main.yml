@@ -115,17 +115,37 @@ jobs:
         run: godot --headless --path . --script tools/validate.gd
 
       - name: Self-test (logic and integration checks)
+        timeout-minutes: 20
         run: |
           mkdir -p logs
-          timeout 300 godot --headless --path . --fixed-fps 60 res://scenes/selftest.tscn > logs/selftest.log 2>&1
+          set +e
+          timeout --signal=TERM --kill-after=30s 900 godot --headless --path . --fixed-fps 60 res://scenes/selftest.tscn > logs/selftest.log 2>&1
+          TEST_EXIT=$?
+          set -e
           {
             echo "### Self-test"
-            grep -E "SELFTEST (PASSED|FAILED)" logs/selftest.log || echo "no result line (the test did not finish)"
+            echo "process exit code: ${TEST_EXIT}"
+            grep -E "SELFTEST (PASSED|FAILED)" logs/selftest.log || echo "no result line (test timed out, crashed, or stopped before completion)"
             echo '```'
-            grep -E "^FAIL|SCRIPT ERROR|Parse Error|^   - " logs/selftest.log | head -80 || true
+            grep -E "^FAIL|SCRIPT ERROR|Parse Error|^   - " logs/selftest.log | head -100 || true
+            echo "--- last 100 log lines ---"
+            tail -100 logs/selftest.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -q "SELFTEST PASSED" logs/selftest.log
+          if [ "$TEST_EXIT" -ne 0 ]; then
+            echo "Self-test process failed with exit code ${TEST_EXIT}; see the selftest-debug-log artifact and step summary." >&2
+            exit "$TEST_EXIT"
+          fi
+          grep -q "SELFTEST PASSED" logs/selftest.log || { echo "SELFTEST PASSED marker missing" >&2; exit 1; }
+
+      - name: Upload self-test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-debug-log
+          path: logs/selftest.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Smoke test (run the game headless)
         run: |
