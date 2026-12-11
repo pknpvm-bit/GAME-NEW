@@ -3,7 +3,16 @@ name: Build Android APK
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_build:
+        description: "Build a RELEASE APK instead of a debug one"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 env:
   GODOT_VERSION: "4.3"
@@ -13,7 +22,9 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      RELEASE_MODE: ${{ (github.ref_type == 'tag' || inputs.release_build) && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,11 +59,31 @@ jobs:
           mv tpl/templates "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}"
           godot --headless --version
 
-      - name: Create debug keystore and editor settings
+      - name: Choose the signing key
+        env:
+          SECRET_KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          keytool -genkey -v -keystore "$HOME/debug.keystore" -alias androiddebugkey \
-            -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "$SECRET_KS" ] && [ -n "$SECRET_PASS" ] && [ -n "$SECRET_ALIAS" ]; then
+            echo "$SECRET_KS" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "KS_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "KS_PASS=$SECRET_PASS" >> "$GITHUB_ENV"
+            echo "KS_ALIAS=$SECRET_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGNING=private repository key" >> "$GITHUB_ENV"
+          elif [ "$RELEASE_MODE" = "true" ]; then
+            echo "Release builds require ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS GitHub secrets." >&2
+            exit 1
+          else
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "KS_PATH=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
+            echo "KS_PASS=android" >> "$GITHUB_ENV"
+            echo "KS_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+            echo "SIGNING=temporary CI debug key (use own secrets for persistent updates)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Editor settings, export signing and version
+        run: |
           mkdir -p "$HOME/.config/godot"
           cat > "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres" <<SETTINGS
           [gd_resource type="EditorSettings" format=3]
@@ -60,11 +91,20 @@ jobs:
           [resource]
           export/android/android_sdk_path = "${ANDROID_SDK_ROOT}"
           export/android/java_sdk_path = "${JAVA_HOME}"
-          export/android/debug_keystore = "$HOME/debug.keystore"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_pass = "android"
+          export/android/debug_keystore = "${KS_PATH}"
+          export/android/debug_keystore_user = "${KS_ALIAS}"
+          export/android/debug_keystore_pass = "${KS_PASS}"
           SETTINGS
           sed -i 's/^          //' "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres"
+          sed -i -E "s|^keystore/debug=.*|keystore/debug=\"${KS_PATH}\"|; s|^keystore/debug_user=.*|keystore/debug_user=\"${KS_ALIAS}\"|; s|^keystore/debug_password=.*|keystore/debug_password=\"${KS_PASS}\"|; s|^keystore/release=.*|keystore/release=\"${KS_PATH}\"|; s|^keystore/release_user=.*|keystore/release_user=\"${KS_ALIAS}\"|; s|^keystore/release_password=.*|keystore/release_password=\"${KS_PASS}\"|" export_presets.cfg
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VN="${GITHUB_REF_NAME#v}"
+          else
+            VN="$(grep -oP '^version/name="\K[^"]+' export_presets.cfg | head -1)"
+          fi
+          sed -i -E "s|^version/code=.*|version/code=${GITHUB_RUN_NUMBER}|; s|^version/name=.*|version/name=\"${VN}\"|" export_presets.cfg
+          echo "VERSION_NAME=$VN" >> "$GITHUB_ENV"
+          echo "Version $VN (code ${GITHUB_RUN_NUMBER}), release mode: $RELEASE_MODE"
 
       - name: Import project resources
         run: |
@@ -75,10 +115,9 @@ jobs:
         run: godot --headless --path . --script tools/validate.gd
 
       - name: Self-test (logic and integration checks)
-        continue-on-error: true
         run: |
           mkdir -p logs
-          timeout 300 godot --headless --path . --fixed-fps 60 res://scenes/selftest.tscn > logs/selftest.log 2>&1 || true
+          timeout 300 godot --headless --path . --fixed-fps 60 res://scenes/selftest.tscn > logs/selftest.log 2>&1
           {
             echo "### Self-test"
             grep -E "SELFTEST (PASSED|FAILED)" logs/selftest.log || echo "no result line (the test did not finish)"
@@ -89,13 +128,13 @@ jobs:
           grep -q "SELFTEST PASSED" logs/selftest.log
 
       - name: Smoke test (run the game headless)
-        continue-on-error: true
         run: |
           mkdir -p logs
-          timeout 240 godot --headless --path . --fixed-fps 60 --quit-after 900 res://scenes/test_arena.tscn > logs/smoke_arena.log 2>&1 || true
-          timeout 600 godot --headless --path . --fixed-fps 60 --quit-after 3000 res://scenes/world.tscn > logs/smoke_world.log 2>&1 || true
+          timeout 240 godot --headless --path . --fixed-fps 60 --quit-after 900 res://scenes/test_arena.tscn > logs/smoke_arena.log 2>&1
+          timeout 600 godot --headless --path . --fixed-fps 60 --quit-after 3000 res://scenes/world.tscn > logs/smoke_world.log 2>&1
           {
             echo "### Smoke test"
+            echo "bot shots logged in the practice arena: $(grep -c BOTDBG logs/smoke_arena.log || true)"
             for f in logs/smoke_arena.log logs/smoke_world.log; do
               echo "**$f**: $(grep -cE 'SCRIPT ERROR|Parse Error|ERROR:' "$f" || true) error lines"
               echo '```'
@@ -108,22 +147,66 @@ jobs:
       - name: Export Android APK
         run: |
           mkdir -p build
-          godot --headless --path . --export-debug "Android" build/BharatBattleRoyale.apk
+          if [ "$RELEASE_MODE" = "true" ]; then
+            echo "MODE=release" >> "$GITHUB_ENV"
+            godot --headless --path . --export-release "Android" build/BharatBattleRoyale.apk
+          else
+            echo "MODE=debug" >> "$GITHUB_ENV"
+            godot --headless --path . --export-debug "Android" build/BharatBattleRoyale.apk
+          fi
 
-      - name: Check APK exists and size
+      - name: Check APK exists, size and signature
         run: |
           test -f build/BharatBattleRoyale.apk || { echo "APK missing"; exit 1; }
           SIZE=$(stat -c%s build/BharatBattleRoyale.apk)
           echo "APK size: $((SIZE/1024/1024)) MB ($SIZE bytes)"
-          echo "### APK size: $((SIZE/1024/1024)) MB of ${MAX_APK_MB} MB allowed" >> "$GITHUB_STEP_SUMMARY"
           LIMIT=$((MAX_APK_MB*1024*1024))
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --print-certs build/BharatBattleRoyale.apk | tee build/signing.txt
+          cp build/BharatBattleRoyale.apk "build/BharatBattleRoyale-${VERSION_NAME}-${MODE}.apk"
+          sha256sum "build/BharatBattleRoyale-${VERSION_NAME}-${MODE}.apk" > "build/BharatBattleRoyale-${VERSION_NAME}-${MODE}.apk.sha256"
+          {
+            echo "### APK"
+            echo "- file: BharatBattleRoyale-${VERSION_NAME}-${MODE}.apk (${MODE} build)"
+            echo "- size: **$((SIZE/1024/1024)) MB** of ${MAX_APK_MB} MB allowed"
+            echo "- signed with: ${SIGNING}"
+            echo "- sha256: $(cut -d' ' -f1 build/BharatBattleRoyale-${VERSION_NAME}-${MODE}.apk.sha256)"
+            echo
+            echo "Largest files inside the APK:"
+            echo '```'
+            unzip -l build/BharatBattleRoyale.apk | sort -k1 -n -r | head -12
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           [ "$SIZE" -le "$LIMIT" ] || { echo "APK exceeds ${MAX_APK_MB} MB"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
           name: BharatBattleRoyale-apk
-          path: build/BharatBattleRoyale.apk
+          path: |
+            build/BharatBattleRoyale-*.apk
+            build/BharatBattleRoyale-*.sha256
+            build/signing.txt
           if-no-files-found: error
+
+      - name: Create GitHub release (tags only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK="build/BharatBattleRoyale-${VERSION_NAME}-${MODE}.apk"
+          SIZE_MB=$(( $(stat -c%s "$APK") / 1024 / 1024 ))
+          {
+            echo "## Bharat Battle Royale ${VERSION_NAME}"
+            echo
+            awk '/^## /{n++} n==1' CHANGELOG.md | tail -n +2
+            echo
+            echo "- APK size: ${SIZE_MB} MB (limit ${MAX_APK_MB} MB)"
+            echo "- signed with: ${SIGNING}"
+            echo "- sha256: $(cut -d' ' -f1 "${APK}.sha256")"
+            echo
+            echo "Install: see INSTALL_bn.md (enable 'install unknown apps', open the APK)."
+          } > build/RELEASE_NOTES.md
+          gh release create "$GITHUB_REF_NAME" "$APK" "${APK}.sha256" \
+            --title "Bharat Battle Royale ${VERSION_NAME}" --notes-file build/RELEASE_NOTES.md
 
       - uses: actions/upload-artifact@v4
         if: always()
